@@ -1,0 +1,144 @@
+# If you're in Cloud Shell, you already have gcloud.
+gcloud auth application-default login          # signs in your lab user
+gcloud config set project YOUR_PROJECT_ID
+gcloud config set compute/region us-central1   # or your region
+Install the SDKs (works in Cloud Shell, Linux, macOS, or Windows PowerShell):
+
+bash
+Copy code
+python3 -m pip install --upgrade \
+  google-cloud-aiplatform[agent_engines,adk] google-genai
+These packages give you the Vertex AI Agent Engine runtime + ADK (Agent Development Kit) and Google’s GenAI SDK. 
+Google Cloud Documentation
++1
+
+2) Minimal project layout
+arduino
+Copy code
+scrum-agent/
+├─ main.py
+├─ tools.py
+├─ config.py
+└─ requirements.txt
+requirements.txt
+
+shell
+Copy code
+google-cloud-aiplatform[agent_engines,adk]>=1.111
+google-genai>=0.3.0
+3) Drop-in code
+config.py
+
+python
+Copy code
+# Basic knobs you can tweak
+MODEL = "gemini-2.5-flash"     # fast & cheap for promptathons
+REGION = "us-central1"
+SYSTEM_PROMPT = """You are a concise Scrum Coach.
+Answer in 5-8 sentences max.
+Be practical. Cover: goals, participation, quick improvements.
+If user asks about retros, reviews, planning, standups, or backlog refinement,
+tailor guidance to that event and suggest 1 metric to track next sprint.
+"""
+tools.py (one tiny “tool” the model can call)
+
+python
+Copy code
+from typing import TypedDict, Literal
+import datetime as dt
+
+class PulseInput(TypedDict):
+    event: Literal["retro", "review", "planning", "standup", "refinement"]
+    participation_rate: int  # 0-100
+
+def pulse_check(event: str, participation_rate: int) -> str:
+    """Return a one-line suggestion based on participation.
+    Args:
+      event: 'retro' | 'review' | 'planning' | 'standup' | 'refinement'
+      participation_rate: 0-100 for last sprint
+    """
+    now = dt.date.today().isoformat()
+    if participation_rate >= 80:
+        return f"[{now}] {event}: Great turnout. Try rotating facilitator to keep energy high."
+    if participation_rate >= 50:
+        return f"[{now}] {event}: Mid participation. Use a 2-minute check-in round to engage everyone."
+    return f"[{now}] {event}: Low participation. Pre-send agenda + anonymous prompt; timebox and call on volunteers."
+main.py (run locally or in Cloud Run later; keeps it simple)
+
+python
+Copy code
+import os
+from google import genai
+from google.genai.types import Tool, FunctionDeclaration
+from config import MODEL, REGION, SYSTEM_PROMPT
+from tools import pulse_check
+
+# --- Wire the tool for function calling ---
+pulse_decl = FunctionDeclaration(
+    name="pulse_check",
+    description="Suggest a quick improvement based on participation percentage for a Scrum event.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "event": {"type": "string", "enum": ["retro","review","planning","standup","refinement"]},
+            "participation_rate": {"type": "number", "minimum": 0, "maximum": 100},
+        },
+        "required": ["event","participation_rate"],
+    },
+)
+
+def call_tool(name, args):
+    if name == "pulse_check":
+        return pulse_check(args["event"], int(args["participation_rate"]))
+    return "Unknown tool."
+
+def run_query(user_question: str):
+    client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT"), location=REGION)
+
+    # System instruction keeps answers short & Scrum-focused
+    sys_msg = {"role": "user", "content": SYSTEM_PROMPT}
+
+    # Let the model decide to call tools (or not)
+    result = client.models.generate_content(
+        model=MODEL,
+        contents=[sys_msg, {"role": "user", "content": user_question}],
+        tools=[Tool(function_declarations=[pulse_decl])],
+    )
+
+    # If the model decided to call a tool, execute it and send back the tool output
+    if getattr(result, "function_calls", None):
+        fc = result.function_calls[0]
+        tool_output = call_tool(fc.name, fc.args)
+        # Send tool result back for final answer
+        followup = client.models.generate_content(
+            model=MODEL,
+            contents=[
+                sys_msg,
+                {"role": "user", "content": user_question},
+                {"role": "tool", "name": fc.name, "content": tool_output},
+            ],
+        )
+        return followup.text
+    else:
+        return result.text
+
+if __name__ == "__main__":
+    print("Enter your Scrum question (or paste your file text). Press Ctrl+C to exit.\n")
+    while True:
+        try:
+            q = input("Q> ")
+            if not q.strip():
+                continue
+            print("\n----- Answer -----")
+            print(run_query(q))
+            print("------------------\n")
+        except KeyboardInterrupt:
+            print("\nBye!")
+            break
+
+
+
+
+cd scrum-agent
+python3 -m pip install -r requirements.txt
+python3 main.py
