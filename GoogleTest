@@ -1,144 +1,66 @@
-# If you're in Cloud Shell, you already have gcloud.
-gcloud auth application-default login          # signs in your lab user
-gcloud config set project YOUR_PROJECT_ID
-gcloud config set compute/region us-central1   # or your region
-Install the SDKs (works in Cloud Shell, Linux, macOS, or Windows PowerShell):
-
-bash
-Copy code
-python3 -m pip install --upgrade \
-  google-cloud-aiplatform[agent_engines,adk] google-genai
-These packages give you the Vertex AI Agent Engine runtime + ADK (Agent Development Kit) and Google’s GenAI SDK. 
-Google Cloud Documentation
-+1
-
-2) Minimal project layout
-arduino
-Copy code
-scrum-agent/
-├─ main.py
-├─ tools.py
-├─ config.py
-└─ requirements.txt
 requirements.txt
-
-shell
-Copy code
-google-cloud-aiplatform[agent_engines,adk]>=1.111
+google-adk>=0.2.0
+google-cloud-aiplatform>=1.66.0
 google-genai>=0.3.0
-3) Drop-in code
-config.py
 
-python
-Copy code
-# Basic knobs you can tweak
-MODEL = "gemini-2.5-flash"     # fast & cheap for promptathons
-REGION = "us-central1"
-SYSTEM_PROMPT = """You are a concise Scrum Coach.
-Answer in 5-8 sentences max.
-Be practical. Cover: goals, participation, quick improvements.
-If user asks about retros, reviews, planning, standups, or backlog refinement,
-tailor guidance to that event and suggest 1 metric to track next sprint.
-"""
-tools.py (one tiny “tool” the model can call)
+🔑 .env.example
+# Copy to .env and set your values (Cloud Shell or local).
+GOOGLE_CLOUD_PROJECT=your-gcp-project-id
+VERTEXAI_LOCATION=us-central1
 
-python
-Copy code
-from typing import TypedDict, Literal
+
+In Cloud Shell you can skip .env and just run:
+gcloud config set project YOUR_PROJECT_ID
+
+🧩 scrum_agent/init.py
+# ADK discovers your agent package via this import.
+from .agent import root_agent  # noqa: F401
+
+🛠️ scrum_agent/tools.py
+from typing import Literal
 import datetime as dt
 
-class PulseInput(TypedDict):
-    event: Literal["retro", "review", "planning", "standup", "refinement"]
-    participation_rate: int  # 0-100
-
-def pulse_check(event: str, participation_rate: int) -> str:
-    """Return a one-line suggestion based on participation.
-    Args:
-      event: 'retro' | 'review' | 'planning' | 'standup' | 'refinement'
-      participation_rate: 0-100 for last sprint
+def pulse_check(event: Literal["retro","review","planning","standup","refinement"],
+                participation_rate: int) -> str:
     """
-    now = dt.date.today().isoformat()
+    Return a one-line suggestion based on participation for a Scrum event.
+    """
+    today = dt.date.today().isoformat()
     if participation_rate >= 80:
-        return f"[{now}] {event}: Great turnout. Try rotating facilitator to keep energy high."
-    if participation_rate >= 50:
-        return f"[{now}] {event}: Mid participation. Use a 2-minute check-in round to engage everyone."
-    return f"[{now}] {event}: Low participation. Pre-send agenda + anonymous prompt; timebox and call on volunteers."
-main.py (run locally or in Cloud Run later; keeps it simple)
+        tip = "Great turnout. Rotate facilitator or try 'appreciations' to keep energy high."
+    elif participation_rate >= 50:
+        tip = "Medium turnout. Open with a 2-minute round-robin check-in to include quiet voices."
+    else:
+        tip = "Low participation. Pre-send agenda, allow anonymous ideas, and timebox to reduce pressure."
+    return f"[{today}] {event}: {tip}"
 
-python
-Copy code
-import os
-from google import genai
-from google.genai.types import Tool, FunctionDeclaration
-from config import MODEL, REGION, SYSTEM_PROMPT
-from tools import pulse_check
+🧠 scrum_agent/agent.py
+from google.adk.agents import Agent
+from .tools import pulse_check
 
-# --- Wire the tool for function calling ---
-pulse_decl = FunctionDeclaration(
-    name="pulse_check",
-    description="Suggest a quick improvement based on participation percentage for a Scrum event.",
-    parameters={
-        "type": "object",
-        "properties": {
-            "event": {"type": "string", "enum": ["retro","review","planning","standup","refinement"]},
-            "participation_rate": {"type": "number", "minimum": 0, "maximum": 100},
-        },
-        "required": ["event","participation_rate"],
-    },
+# This is the entry-point ADK Web looks for.
+root_agent = Agent(
+    name="scrum_coach",
+    model="gemini-2.5-flash",   # fast & promptathon-friendly
+    description="Concise Scrum Coach for teams",
+    instruction=(
+        "You are a concise Scrum Coach. Answer in 5–8 sentences max. "
+        "Be practical. If the user mentions retros, reviews, planning, "
+        "standups, or refinement, tailor advice and include ONE metric to "
+        "track next sprint. If participation % is provided, call pulse_check."
+    ),
+    tools=[pulse_check],  # simple Python function the model can call
 )
 
-def call_tool(name, args):
-    if name == "pulse_check":
-        return pulse_check(args["event"], int(args["participation_rate"]))
-    return "Unknown tool."
+📘 README.md
+# Scrum Agent (ADK Web)
 
-def run_query(user_question: str):
-    client = genai.Client(vertexai=True, project=os.getenv("GOOGLE_CLOUD_PROJECT"), location=REGION)
+A super-simple Scrum coach agent for a promptathon. Runs locally or in your Google Cloud lab using **ADK Web**.
 
-    # System instruction keeps answers short & Scrum-focused
-    sys_msg = {"role": "user", "content": SYSTEM_PROMPT}
+## 1) Setup
 
-    # Let the model decide to call tools (or not)
-    result = client.models.generate_content(
-        model=MODEL,
-        contents=[sys_msg, {"role": "user", "content": user_question}],
-        tools=[Tool(function_declarations=[pulse_decl])],
-    )
-
-    # If the model decided to call a tool, execute it and send back the tool output
-    if getattr(result, "function_calls", None):
-        fc = result.function_calls[0]
-        tool_output = call_tool(fc.name, fc.args)
-        # Send tool result back for final answer
-        followup = client.models.generate_content(
-            model=MODEL,
-            contents=[
-                sys_msg,
-                {"role": "user", "content": user_question},
-                {"role": "tool", "name": fc.name, "content": tool_output},
-            ],
-        )
-        return followup.text
-    else:
-        return result.text
-
-if __name__ == "__main__":
-    print("Enter your Scrum question (or paste your file text). Press Ctrl+C to exit.\n")
-    while True:
-        try:
-            q = input("Q> ")
-            if not q.strip():
-                continue
-            print("\n----- Answer -----")
-            print(run_query(q))
-            print("------------------\n")
-        except KeyboardInterrupt:
-            print("\nBye!")
-            break
-
-
-
-
-cd scrum-agent
-python3 -m pip install -r requirements.txt
-python3 main.py
+### Cloud Shell (recommended)
+```bash
+gcloud auth application-default login
+gcloud config set project YOUR_PROJECT_ID
+python3 -m pip install --upgrade -r requirements.txt
